@@ -1,0 +1,368 @@
+## Flox Environment Manifest -----------------------------------------
+##
+##   _Everything_ you need to know about the _manifest_ is here:
+##
+##   https://flox.dev/docs/reference/command-reference/manifest.toml/
+##
+## -------------------------------------------------------------------
+# Flox manifest version managed by Flox CLI
+version = 1
+
+
+## Install Packages --------------------------------------------------
+##  $ flox install gum  <- puts a package in [install] section below
+##  $ flox search gum   <- search for a package
+##  $ flox show gum     <- show all versions of a package
+## -------------------------------------------------------------------
+[install]
+kubectl.pkg-path = "kubectl"
+k9s.pkg-path = "k9s"
+kubernetes-helm.pkg-path = "kubernetes-helm"
+git.pkg-path = "git"
+gum.pkg-path = "gum"
+jq.pkg-path = "jq"
+yq-go.pkg-path = "yq-go"
+curl.pkg-path = "curl"
+bat.pkg-path = "bat"
+stern.pkg-path = "stern"
+kubectx.pkg-path = "kubectx"
+
+
+## Environment Variables ---------------------------------------------
+##  ... available for use in the activated environment
+##      as well as [hook], [profile] scripts and [services] below.
+## -------------------------------------------------------------------
+[vars]
+K8S_TOOLKIT_CONFIG = "$FLOX_ENV_CACHE/k8s_config.sh"
+K8S_TOOLKIT_LOGS = "$FLOX_ENV_CACHE/logs"
+
+
+## Activation Hook ---------------------------------------------------
+##  ... run by _bash_ shell when you run 'flox activate'.
+## -------------------------------------------------------------------
+[hook]
+on-activate = '''
+clone_kubeconfig_from_git() {
+    local repo="$1"
+    local path_in_repo="$2"
+    local branch="${3:-main}"
+
+    local temp_dir=$(mktemp -d)
+
+    echo "Cloning repository..."
+    if git clone --depth 1 --branch "$branch" "$repo" "$temp_dir" 2>&1 | tee -a "$K8S_TOOLKIT_LOGS/git.log"; then
+        if [ -f "$temp_dir/$path_in_repo" ]; then
+            cp "$temp_dir/$path_in_repo" "$FLOX_ENV_CACHE/kubeconfig"
+            chmod 600 "$FLOX_ENV_CACHE/kubeconfig"
+            rm -rf "$temp_dir"
+            echo "✅ Kubeconfig cloned successfully"
+            return 0
+        else
+            echo "❌ File not found in repository: $path_in_repo"
+            rm -rf "$temp_dir"
+            return 1
+        fi
+    else
+        echo "❌ Git clone failed"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+}
+
+bootstrap_k8s() {
+    clear
+
+    gum style \
+        --border rounded \
+        --border-foreground 240 \
+        --padding "1 2" \
+        --margin "1 0" \
+        --width 70 \
+        "$(gum style --foreground 27 --bold 'K8s Admin Toolkit Bootstrap')
+
+$(gum style --foreground 240 'First-time setup for your Kubernetes admin environment')"
+
+    mkdir -p "$K8S_TOOLKIT_LOGS"
+
+    echo ""
+    local source=$(gum choose --header "Select kubeconfig source:" \
+        "Clone from git repo" \
+        "Copy existing file" \
+        "Use ~/.kube/config")
+
+    case "$source" in
+        "Clone from git repo")
+            echo ""
+            echo "$(gum style --foreground 240 'Enter git repository details for kubeconfig')"
+
+            local repo=$(gum input --prompt "Git repo URL: " --placeholder "git@github.com:org/k8s-configs.git")
+            [ -z "$repo" ] && { echo "❌ Repository URL required"; return 1; }
+
+            local path_in_repo=$(gum input --prompt "Path in repo: " --value "kubeconfig" --placeholder "kubeconfig or clusters/prod.yaml")
+            [ -z "$path_in_repo" ] && path_in_repo="kubeconfig"
+
+            local branch=$(gum input --prompt "Branch: " --value "main" --placeholder "main")
+            [ -z "$branch" ] && branch="main"
+
+            if ! clone_kubeconfig_from_git "$repo" "$path_in_repo" "$branch"; then
+                echo "❌ Failed to clone kubeconfig"
+                return 1
+            fi
+
+            if ! kubectl config view --kubeconfig="$FLOX_ENV_CACHE/kubeconfig" >/dev/null 2>&1; then
+                echo "❌ Invalid kubeconfig file"
+                return 1
+            fi
+
+            cat > "$K8S_TOOLKIT_CONFIG" << EOF
+KUBECONFIG_SOURCE="git"
+KUBECONFIG_GIT_REPO="$repo"
+KUBECONFIG_GIT_PATH="$path_in_repo"
+KUBECONFIG_GIT_BRANCH="$branch"
+EOF
+            ;;
+
+        "Copy existing file")
+            echo ""
+            local file_path=$(gum input --prompt "Path to kubeconfig: " --placeholder "$HOME/.kube/config")
+            [ -z "$file_path" ] && file_path="$HOME/.kube/config"
+
+            if [ ! -f "$file_path" ]; then
+                echo "❌ File not found: $file_path"
+                return 1
+            fi
+
+            cp "$file_path" "$FLOX_ENV_CACHE/kubeconfig"
+            chmod 600 "$FLOX_ENV_CACHE/kubeconfig"
+
+            if ! kubectl config view --kubeconfig="$FLOX_ENV_CACHE/kubeconfig" >/dev/null 2>&1; then
+                echo "❌ Invalid kubeconfig file"
+                return 1
+            fi
+
+            cat > "$K8S_TOOLKIT_CONFIG" << EOF
+KUBECONFIG_SOURCE="copy"
+KUBECONFIG_ORIGINAL_PATH="$file_path"
+EOF
+            ;;
+
+        "Use ~/.kube/config")
+            if [ ! -f "$HOME/.kube/config" ]; then
+                echo "❌ ~/.kube/config not found"
+                return 1
+            fi
+
+            cp "$HOME/.kube/config" "$FLOX_ENV_CACHE/kubeconfig"
+            chmod 600 "$FLOX_ENV_CACHE/kubeconfig"
+
+            if ! kubectl config view --kubeconfig="$FLOX_ENV_CACHE/kubeconfig" >/dev/null 2>&1; then
+                echo "❌ Invalid kubeconfig file"
+                return 1
+            fi
+
+            cat > "$K8S_TOOLKIT_CONFIG" << EOF
+KUBECONFIG_SOURCE="system"
+EOF
+            ;;
+    esac
+
+    export KUBECONFIG="$FLOX_ENV_CACHE/kubeconfig"
+    echo ""
+    echo "$(gum style --foreground 34 --bold '✅ Kubeconfig configured successfully')"
+    echo ""
+}
+
+setup_k8s_env() {
+    if [ -f "$K8S_TOOLKIT_CONFIG" ]; then
+        source "$K8S_TOOLKIT_CONFIG"
+        export KUBECONFIG="$FLOX_ENV_CACHE/kubeconfig"
+    fi
+}
+
+refresh_kubeconfig() {
+    if [ ! -f "$K8S_TOOLKIT_CONFIG" ]; then
+        echo "❌ No configuration found. Run 'bootstrap' first."
+        return 1
+    fi
+
+    source "$K8S_TOOLKIT_CONFIG"
+
+    case "$KUBECONFIG_SOURCE" in
+        "git")
+            echo "Refreshing kubeconfig from git..."
+            clone_kubeconfig_from_git "$KUBECONFIG_GIT_REPO" "$KUBECONFIG_GIT_PATH" "$KUBECONFIG_GIT_BRANCH"
+            ;;
+        "copy")
+            echo "Refreshing kubeconfig from original file..."
+            if [ -f "$KUBECONFIG_ORIGINAL_PATH" ]; then
+                cp "$KUBECONFIG_ORIGINAL_PATH" "$FLOX_ENV_CACHE/kubeconfig"
+                chmod 600 "$FLOX_ENV_CACHE/kubeconfig"
+                echo "✅ Kubeconfig refreshed"
+            else
+                echo "❌ Original file not found: $KUBECONFIG_ORIGINAL_PATH"
+                return 1
+            fi
+            ;;
+        "system")
+            echo "Refreshing kubeconfig from ~/.kube/config..."
+            if [ -f "$HOME/.kube/config" ]; then
+                cp "$HOME/.kube/config" "$FLOX_ENV_CACHE/kubeconfig"
+                chmod 600 "$FLOX_ENV_CACHE/kubeconfig"
+                echo "✅ Kubeconfig refreshed"
+            else
+                echo "❌ ~/.kube/config not found"
+                return 1
+            fi
+            ;;
+    esac
+}
+
+show_k8s_help() {
+    local current_context=$(kubectl config current-context 2>/dev/null || echo "none")
+    local cluster_server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || echo "none")
+    local namespace=$(kubectl config view --minify -o jsonpath='{..namespace}' 2>/dev/null || echo "default")
+    local context_count=$(kubectl config get-contexts --no-headers 2>/dev/null | wc -l)
+
+    local header_content=$(cat << EOF
+$(gum style --foreground 141 --bold 'K8s Admin Toolkit')
+
+Current Configuration:
+  KUBECONFIG:      $KUBECONFIG
+  Current Context: $(gum style --foreground 212 "$current_context")
+  Cluster Server:  $(gum style --foreground 212 "$cluster_server")
+  Namespace:       $(gum style --foreground 212 "$namespace")
+
+Available Tools:
+  $(gum style --foreground 212 'kubectl')         Kubernetes CLI
+  $(gum style --foreground 212 'k9s')            Terminal UI for Kubernetes
+  $(gum style --foreground 212 'helm')           Kubernetes package manager
+
+Commands:
+  $(gum style --foreground 212 'bootstrap')      Run setup wizard
+  $(gum style --foreground 212 'refresh')        Re-pull kubeconfig from source
+  $(gum style --foreground 212 'info')          Show this help
+
+Available contexts: $context_count
+EOF
+)
+
+    gum style \
+        --border rounded \
+        --border-foreground 240 \
+        --padding "1 2" \
+        --margin "1 0" \
+        --width 80 \
+        "$header_content"
+}
+
+mkdir -p "$K8S_TOOLKIT_LOGS"
+
+if [ -n "$KUBECONFIG" ]; then
+    export KUBECONFIG
+elif [ -f "$FLOX_ENV_CACHE/kubeconfig" ]; then
+    export KUBECONFIG="$FLOX_ENV_CACHE/kubeconfig"
+elif [ -f "$HOME/.kube/config" ]; then
+    export KUBECONFIG="$HOME/.kube/config"
+else
+    export KUBECONFIG="$FLOX_ENV_CACHE/kubeconfig"
+fi
+
+if [ ! -f "$KUBECONFIG" ]; then
+    gum style --foreground 212 --bold "No kubeconfig found. Let's set one up!"
+    bootstrap_k8s
+elif [ -f "$K8S_TOOLKIT_CONFIG" ]; then
+    setup_k8s_env
+fi
+
+show_k8s_help
+'''
+
+
+## Profile script ----------------------------------------------------
+## ... sourced by _your shell_ when you run 'flox activate'.
+## -------------------------------------------------------------------
+[profile]
+bash = '''
+bootstrap() {
+  bootstrap_k8s
+}
+
+refresh() {
+  refresh_kubeconfig
+}
+
+info() {
+  show_k8s_help
+}
+'''
+
+zsh = '''
+bootstrap() {
+  bootstrap_k8s
+}
+
+refresh() {
+  refresh_kubeconfig
+}
+
+info() {
+  show_k8s_help
+}
+'''
+
+fish = '''
+function bootstrap
+  bootstrap_k8s
+end
+
+function refresh
+  refresh_kubeconfig
+end
+
+function info
+  show_k8s_help
+end
+'''
+
+
+## Services ---------------------------------------------------------
+##  $ flox services start             <- Starts all services
+##  $ flox services status            <- Status of running services
+##  $ flox activate --start-services  <- Activates & starts all
+## ------------------------------------------------------------------
+[services]
+# myservice.command = "python3 -m http.server"
+
+
+## Include ----------------------------------------------------------
+## ... environments to create a composed environment
+## ------------------------------------------------------------------
+[include]
+# environments = [
+#     { dir = "../common" }
+# ]
+
+
+## Build and publish your own packages ------------------------------
+##  $ flox build
+##  $ flox publish
+## ------------------------------------------------------------------
+[build]
+# [build.myproject]
+# description = "The coolest project ever"
+# version = "0.0.1"
+# command = """
+#   mkdir -p $out/bin
+#   cargo build --release
+#   cp target/release/myproject $out/bin/myproject
+# """
+
+
+## Other Environment Options -----------------------------------------
+[options]
+systems = [
+  "aarch64-darwin",
+  "aarch64-linux",
+  "x86_64-darwin",
+  "x86_64-linux",
+]
